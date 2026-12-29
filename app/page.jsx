@@ -282,41 +282,50 @@ export default function App() {
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned status ${response.status}`);
+        const detail = await response.text().catch(() => "");
+        throw new Error(`Server returned status ${response.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}`);
       }
 
-      const source = new EventSource(`/api/chatstream?id=${botMsgId}&dbToken=${encodeURIComponent(settings.dbToken)}`);
-      
-      source.onmessage = (e) => {
-        const chunk = JSON.parse(e.data);
-        setMessages((prev) => ({ ...prev, [botMsgId]: { ...prev[botMsgId], content: prev[botMsgId].content + chunk } }));
-      };
+      if (!response.body) throw new Error("This browser cannot read the response stream.");
 
-      source.onerror = () => {
-        source.close();
-        // Triggered when EventSource drops or is interrupted without finishing
-        setMessages((prev) => {
-          const currentContent = prev[botMsgId]?.content || "";
-          
-          if (!currentContent) {
-            return {
-              ...prev,
-              [botMsgId]: { 
-                ...prev[botMsgId], 
-                content: `⚠️ **Network Error:** Connection lost to the stream. Please check your internet connection and click "Retry".` 
-              }
-            };
-          } else {
-             return {
-              ...prev,
-              [botMsgId]: { 
-                ...prev[botMsgId] 
-              }
-            };
+      // The answer is streamed straight back over this POST request (no Redis,
+      // no EventSource), so it also works on serverless hosting.
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+
+      while (!finished) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+
+        for (const event of events) {
+          const line = event.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          if (payload === "[DONE]") {
+            finished = true;
+            break;
           }
-        });
-      };
-      
+          let chunk;
+          try {
+            chunk = JSON.parse(payload);
+          } catch {
+            chunk = payload;
+          }
+          setMessages((prev) => ({
+            ...prev,
+            [botMsgId]: { ...prev[botMsgId], content: (prev[botMsgId]?.content || "") + chunk },
+          }));
+        }
+      }
+
+      reader.cancel().catch(() => {});
     } catch (error) {
       console.error("Network error sending message:", error);
       setMessages((prev) => ({
